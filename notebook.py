@@ -1,4 +1,11 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# dependencies = [
+#   "shap==0.49.1",
+# ]
+# ///
 # MAGIC %md
 # MAGIC # The Harbor group's list
 # MAGIC Follow CHALLENGE.md. These headings are a starting point; implement and check each stage yourself.
@@ -7,18 +14,22 @@
 # MAGIC Check the runtime, install SHAP, then restart Python before setup.
 
 # COMMAND ----------
+
 import sys
 
 if sys.version_info[:2] != (3, 12):
     raise RuntimeError(f"Select the assigned serverless Python 3.12 environment, then rerun. Current: {sys.version}")
 
 # COMMAND ----------
+
 # MAGIC %pip install shap==0.49.1
 
 # COMMAND ----------
+
 dbutils.library.restartPython()
 
 # COMMAND ----------
+
 # Given browser setup
 import hashlib
 from pathlib import Path
@@ -37,31 +48,117 @@ print({"closed": CLOSED_TABLE, "new": NEW_TABLE, "output_schema": OUTPUT_SCHEMA,
        "outputs": "outputs/ beside this notebook"})
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 1. Know the group's result
 # MAGIC See CHALLENGE.md, outcome 1, and rule 4.
 
 # COMMAND ----------
+
 # Your work here.
 
+# Outcome 1: Know the group's result. Say what the label records. Count its values before training, and set the accuracy every candidate must beat.
+
+# Rule 4: A result is only a closed examination's result. An empty exam_result is neither outcome.
+
+columns = spark.table("training.to6_challenge4_inputs.closed_returns").columns
+print(len(columns), "columns:", ", ".join(columns))
+
+# find the label
+from pyspark.sql import functions as F
+
+closed = spark.table(CLOSED_TABLE)
+
+print("Label: exam_result records the group's result for a closed examination: 'change' (the examination changed\n"
+      "the tax as filed) or 'no change'. It is written by the case records when the examination closes, so it is\n"
+      "only a target, never a feature. An empty exam_result means the examination had not closed: it is neither\n"
+      "outcome, so those rows are dropped (rule 4), not counted as 'no change'.")
+
+# Count every value, including empty, overall and by tax year, before any training.
+result = F.coalesce(F.trim(F.col("exam_result")), F.lit(""))
+counted = closed.withColumn("result", F.when(result == "", F.lit("(empty)")).otherwise(result))
+counted.groupBy("result").count().orderBy("result").show()
+counted.groupBy("tax_year").pivot("result").count().orderBy("tax_year").show()
+
+# Rule 4: keep only closed results, with a 1/0 label (1 = change).
+labeled = (closed.filter(F.col("exam_result").isin("change", "no change"))
+                 .withColumn("label", (F.col("exam_result") == "change").cast("int")))
+unexpected = closed.filter(F.col("exam_result").isNotNull() & ~F.col("exam_result").isin("change", "no change")).count()
+assert unexpected == 0, f"{unexpected} rows hold a result other than change / no change"
+
+train_lab = labeled.filter(F.col("tax_year").between(2020, 2022))
+hold_lab = labeled.filter(F.col("tax_year") == 2023)
+
+# Baseline: always predict the training years' majority class, judged on the 2023 closed results (rule 5).
+train_change_rate = train_lab.agg(F.avg("label")).first()[0]
+majority = 1 if train_change_rate > 0.5 else 0
+hold_n = hold_lab.count()
+hold_change = hold_lab.filter("label = 1").count()
+BASELINE_ACCURACY = (hold_change if majority == 1 else hold_n - hold_change) / hold_n
+
+print(f"Closed results 2020-2022: {train_lab.count()}, change rate {train_change_rate:.3f}; majority = "
+      f"{'change' if majority else 'no change'}")
+print(f"2023 closed results: {hold_n} ({hold_change} change, {hold_n - hold_change} no change)")
+print(f"Accuracy every candidate must beat on 2023 (always '{'change' if majority else 'no change'}'): {BASELINE_ACCURACY:.4f}")
+print("Because about 9 in 10 closed examinations end with no change, accuracy alone rewards a model that never\n"
+      "flags a return; the candidates are also judged on precision and recall for 'change'.")
+
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 2. Choose what the model may learn from
 # MAGIC See CHALLENGE.md, outcome 2, and rules 1 to 3.
 
 # COMMAND ----------
+
 # Your work here.
+# Outcome 2: Choose what the model may learn from. Defend each feature you keep by its source field, its reason and its timing; name the columns you leave out, in one line. Handle empty amounts so that a missing amount and a true zero stay different.
+
+# Rule 1: Learn only from what is known when a new return is scored, before anyone selects it.
+
+# Rule 3: synthetic_group is for the question about groups only; it is never a feature.
+
+
+amount = "withholding_amt"
+spark.sql(f"select count(*) as returns, count({amount}) as filled, count(*) - count({amount}) as empty "
+          f"from training.to6_challenge4_inputs.closed_returns").show()
+
+
+
+print("When withholding_amt is null we do not know what the data is.  When it is 0 we know the withholding_amt is 0.")
+
+print("We can only use withholding_amount when it is not null).")
+
+
+print("features")
+print("wages_amt, copied from return filed, known on selection day")
+print("wages_prior_year_amt, copied from return filed, known on selection day")
+print("agi_amt, copied from return filed, known on selection day")
+print("deduction_amt, copied from return filed, known on selection day")
+print("total_tax_amt, copied from return filed, known on selection day")
+print("prior_year_amended, copied from return filed, known on selection day")
+print("posted_adjustment_amt, copied from return filed, not known on selection day")
+print("exam_result, copied from return filed, not known on selection day")
+print("withholding_amt, copied from a return file, known on selection day")
+
+
+print("Not used: return_id, tax_year, filer_zip, synthetic_group")
+
+
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 3. Train and record two candidates
 # MAGIC See CHALLENGE.md, outcome 3, and rules 5 and 6.
 # MAGIC Record each candidate as its own run in `EXPERIMENT`. Call the helper below after logging both final runs' metrics.
 
 # COMMAND ----------
+
 # Your work here.
 
 # COMMAND ----------
+
 # Given: export just this execution's two MLflow runs. Call after both are finished.
 import mlflow
 import pandas as pd
@@ -84,14 +181,17 @@ def export_candidate_runs(first_run_id, second_run_id):
     pd.DataFrame(rows).to_csv(OUTPUTS / "runs.csv", index=False)
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 4. Set the group's list
 # MAGIC See CHALLENGE.md, outcome 4, and rule 7.
 
 # COMMAND ----------
+
 # Your work here.
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 5. Make the list defensible
 # MAGIC See CHALLENGE.md, outcome 5, and rules 3 and 8.
@@ -108,6 +208,7 @@ def export_candidate_runs(first_run_id, second_run_id):
 # MAGIC "Background dataset has … Subsampling to 100": it is normal.
 
 # COMMAND ----------
+
 # Given: each feature's push on one return's output, from SHAP, for a logistic regression or a tree.
 import pandas as pd
 
@@ -164,9 +265,11 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
     return table.reindex(table["push"].abs().sort_values(ascending=False).index).reset_index(drop=True)
 
 # COMMAND ----------
+
 # Your work here.
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 6. Two tasks: trained model or prompting; the report and the exports
 # MAGIC See CHALLENGE.md, outcome 6, and "What to submit and how it is checked".
@@ -177,4 +280,5 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 # MAGIC Write SUBMISSION.md beside this notebook and the exports under `OUTPUTS`, at the root of your fork's Git folder.
 
 # COMMAND ----------
+
 # Your work here.
