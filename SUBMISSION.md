@@ -62,8 +62,8 @@ comparison below is read back from the runs.
 
 | Run name | Run ID | Model type | Accuracy (0.5 cut) | Baseline | ROC AUC | Average precision |
 | --- | --- | --- | --- | --- | --- | --- |
-| logistic_regression | `412ca306f35d4b58bc9deef6c2ab6863` | scaled logistic regression | 0.912 | 0.905 | 0.815 | 0.412 |
-| decision_tree | `fec7046ad6514e5cb93e018c8fee23b3` | decision tree, depth 4, min 20 per leaf | 0.906 | 0.905 | 0.792 | 0.332 |
+| logistic_regression | `78c7798e76bf41cb9a653f105d1c1d77` | scaled logistic regression | 0.912 | 0.905 | 0.815 | 0.412 |
+| decision_tree | `99738a8318d040079cc68235cb433fa0` | decision tree, depth 4, min 20 per leaf | 0.906 | 0.905 | 0.792 | 0.332 |
 
 Both beat the 0.905 baseline; the tree only by one return (906 vs 905 correct). The logistic
 regression ranks returns better (higher ROC AUC and average precision), which matters for a list
@@ -92,7 +92,7 @@ The same list size on 2023, shorter, for the logistic regression:
 | 3 | 30 | 20 | 10 | 75 |
 | 4 | 40 | 23 | 17 | 72 |
 
-Chosen: **logistic_regression** (run `412ca306f35d4b58bc9deef6c2ab6863`), read at the full capacity
+Chosen: **logistic_regression** (run `78c7798e76bf41cb9a653f105d1c1d77`), read at the full capacity
 of 4 returns per 100. We value Missed Changes the most (FN) so we want to minimize those.  Labor is constant, however, if we miss a change we leave money on the table.
 
 Ties: returns are ordered by score, highest first; returns that share a score are ordered by
@@ -184,8 +184,8 @@ Files that belong to this report:
 `outputs/connection-practice.json` is a practice file and is not part of this report.
 
 * Notebook source commit SHA: [FULL SHA OF THE COMMIT YOU RAN]
-* Chosen MLflow run ID: `412ca306f35d4b58bc9deef6c2ab6863` (logistic_regression); other candidate
-  `fec7046ad6514e5cb93e018c8fee23b3` (decision_tree).
+* Chosen MLflow run ID: `78c7798e76bf41cb9a653f105d1c1d77` (logistic_regression); other candidate
+  `99738a8318d040079cc68235cb433fa0` (decision_tree).
 * Input versions: `training.to6_challenge4_inputs.closed_returns` version 34;
   `training.to6_challenge4_inputs.new_returns` version 13. [The notebook reads the current tables;
   either add `versionAsOf` to its reads or note here that the versions were recorded, not pinned.]
