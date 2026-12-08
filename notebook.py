@@ -119,30 +119,59 @@ print("Because about 9 in 10 closed examinations end with no change, accuracy al
 # Rule 3: synthetic_group is for the question about groups only; it is never a feature.
 
 
-amount = "withholding_amt"
-spark.sql(f"select count(*) as returns, count({amount}) as filled, count(*) - count({amount}) as empty "
-          f"from training.to6_challenge4_inputs.closed_returns").show()
+import pandas as pd
+
+# Empty and zero counts for every amount: only withholding_amt has empties, and a true 0 is a different value.
+for amount in ["wages_amt", "wages_prior_year_amt", "agi_amt", "deduction_amt", "total_tax_amt", "withholding_amt"]:
+    spark.sql(f"select '{amount}' as amount, count(*) as returns, count({amount}) as filled, "
+              f"count(*) - count({amount}) as empty, count_if({amount} = 0) as true_zero "
+              f"from {CLOSED_TABLE}").show()
 
 
 
 print("When withholding_amt is null we do not know what the data is.  When it is 0 we know the withholding_amt is 0.")
 
-print("We can only use withholding_amount when it is not null).")
 
+feature_record = pd.DataFrame([
+    # feature, source field, reason, timing
+    ("deduction_amt", "Form 1040 body, when filed",
+     "a deduction large for the income reported is a common place for an examination to change the tax",
+     "known when scored: on the return as filed"),
+    ("prior_year_amended", "the group's filing records, before this year's return is filed",
+     "a filer who corrected last year's return may have more to correct this year",
+     "known when scored: recorded before this return arrives"),
+    ("wages_amt", "Form 1040 body, when filed",
+     "wages to agi ratio could indicate an issue.",  # your reason
+     "known when scored: on the return as filed"),
+    ("wages_prior_year_amt", "the previous year's Form 1040 body",
+     "A large change in wages may change tax amount",  # your reason
+     "known when scored: filed a year earlier"),
+    ("agi_amt", "Form 1040 body, when filed",
+     "a large agi with small tax could indicate issues.",  # your reason
+     "known when scored: on the return as filed"),
+    ("total_tax_amt", "Form 1040 body, when filed",
+     "a low tax to agi ratio could indicate issues.",  # your reason
+     "known when scored: on the return as filed"),
+    ("withholding_amt", "Form 1040 body, when filed; empty where the extract holds no amount",
+     "the withholding amount can indicate problems if the taxpayer is not withholding enough tax.",  # your reason
+     "known when scored: on the return as filed"),
+    ("withholding_missing", "withholding_amt, empty or not (1 = empty, 0 = an amount, including a true 0)",
+     "keeps a missing withholding amount apart from a true 0 after the empty amount is filled with 0",
+     "known when scored: whether the amount is empty shows on the return as filed"),
+], columns=["feature", "source_field", "reason", "timing"])
+display(feature_record)
 
-print("features")
-print("wages_amt, copied from return filed, known on selection day")
-print("wages_prior_year_amt, copied from return filed, known on selection day")
-print("agi_amt, copied from return filed, known on selection day")
-print("deduction_amt, copied from return filed, known on selection day")
-print("total_tax_amt, copied from return filed, known on selection day")
-print("prior_year_amended, copied from return filed, known on selection day")
-print("posted_adjustment_amt, copied from return filed, not known on selection day")
-print("exam_result, copied from return filed, not known on selection day")
-print("withholding_amt, copied from a return file, known on selection day")
+still_blank = feature_record.loc[feature_record["reason"].str.strip() == "", "feature"].tolist()
+if still_blank:
+    print("Write a reason for:", ", ".join(still_blank))
 
+print("Empty amounts: the training cell adds withholding_missing (1 when withholding_amt is empty) and then fills "
+      "the empty amount with 0, so a missing amount and a true 0 stay different.")
 
-print("Not used: return_id, tax_year, filer_zip, synthetic_group")
+print("Left out: return_id (identifies the return), filer_zip (where the filer lives, rule 2), "
+      "synthetic_group (rule 3), posted_adjustment_amt and exam_result (written when a case closes, rule 1), "
+      "tax_year (it doesn't vary within a list year).")
+
 
 
 
@@ -164,36 +193,20 @@ print("Not used: return_id, tax_year, filer_zip, synthetic_group")
 # rule 6 Two candidates of different model types, each recorded as its own MLflow run, compared from what the runs recorded.
 
 
-# 2. Read the course's training and validation sets, with Monday's flag deduction_missing.
-try:
-    train_table = spark.table("training.to6_c4_8b5cfdf09a59.training")  # the training set: tax years 2020 and 2022
-    valid_table = spark.table("training.to6_c4_8b5cfdf09a59.validation")  # the validation set: tax year 2024
-except Exception:
-    train_table, valid_table = None, None  # not there: load.py makes the same rows
+# 1. The training and validation tables (rule 5): learn from 2020-2022, judge on 2023.
+#    The notebook (re)creates them from the input table, so a replay from the inputs builds the same tables.
+TRAIN_TABLE = f"{OUTPUT_SCHEMA}.training"    # tax years 2020-2022
+VALID_TABLE = f"{OUTPUT_SCHEMA}.validation"  # tax year 2023
+spark.sql(f"CREATE OR REPLACE TABLE {TRAIN_TABLE} AS SELECT * FROM {CLOSED_TABLE} WHERE tax_year BETWEEN 2020 AND 2022")
+spark.sql(f"CREATE OR REPLACE TABLE {VALID_TABLE} AS SELECT * FROM {CLOSED_TABLE} WHERE tax_year = 2023")
+
+# Read them in a fixed order (by return_id) so every run sees the same rows in the same order.
+train = spark.table(TRAIN_TABLE).orderBy("return_id").toPandas()
+valid = spark.table(VALID_TABLE).orderBy("return_id").toPandas()
+assert set(train["tax_year"]) == {2020, 2021, 2022} and set(valid["tax_year"]) == {2023}
 
 
-
-print("wages_amt, copied from return filed, known on selection day")
-print("wages_prior_year_amt, copied from return filed, known on selection day")
-print("agi_amt, copied from return filed, known on selection day")
-print("deduction_amt, copied from return filed, known on selection day")
-print("total_tax_amt, copied from return filed, known on selection day")
-print("prior_year_amended, copied from return filed, known on selection day")
-print("posted_adjustment_amt, copied from return filed, not known on selection day")
-print("exam_result, copied from return filed, not known on selection day")
-print("withholding_amt, copied from a return file, known on selection day")
-
-
-# You do not need to read the lines below. They run load.py, beside this notebook.
-#folder = f"{course_folder}/week-04/day-02/exercise-02-fit-two-candidates"
-#exec(open(f"{folder}/load.py", encoding="utf-8").read())
-# load_sets came from the example's load.py, which is not in this project. The tables are small, so read them into pandas directly.
-assert train_table is not None and valid_table is not None, "Create the training and validation tables first."
-train, valid = train_table.toPandas(), valid_table.toPandas()
-
-
-# 3. The features known before selection, and the label. An empty amount is read as 0.
-assert "train" in globals(), "Run cells 1 and 2 first."
+# 2. The features known before selection (see Outcome 2), and the label. An empty amount is read as 0.
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
@@ -511,6 +524,19 @@ higher = by_group["selection_rate"].idxmax()
 print(f"Selection-rate gap: {gap_pp:.1f} percentage points (group {higher} higher). "
       "This comparison alone cannot tell Harbor what caused the difference; it needs a reason.")
 
+# 3. Written from the tables above (draft: check the numbers against the output and put it in your own words).
+print("\nFor the examiner:")
+print("HN-2024-0429 is first on the list mainly because three amounts on the return as filed pushed its score up the most: "
+      "wages of $16,100 and adjusted gross income of $19,230, both well below the training years' typical return, "
+      "beside a deduction of $48,530, about twice the typical one.")
+print("Smaller pushes came from an amended return the year before and a total tax of $0; the score only orders this "
+      "return for an examiner to open first, says nothing about the taxpayer, and an examiner decides whether to open a case.")
+print("\nGroups:")
+print("On the 2023 closed results the list takes 28 of 663 group A returns (4.2%) and 12 of 337 group B returns (3.6%), "
+      "a gap of 0.7 percentage points. Group A's returns also closed with a change slightly more often (9.8% vs 8.9%), "
+      "which may account for part of the gap, but this comparison alone cannot show the cause; Harbor should review it "
+      "as more years of results close.")
+
 # COMMAND ----------
 
 # MAGIC %md
@@ -525,3 +551,29 @@ print(f"Selection-rate gap: {gap_pp:.1f} percentage points (group {higher} highe
 # COMMAND ----------
 
 # Your work here.
+
+# outcome 6: Choose the technique for two tasks. Trained model or prompting for the cover-sheet summary: decide from the labelled data the group has, the cost, and the harm a wrong summary would do, and say who checks the output. Then the second task: trained model or prompting for sending each letter about paying over time to the team that answers it, decided the same way, by the labelled data the group has, the cost, and the harm a letter sent to the wrong team would do, and say who checks the output.
+
+# DRAFT: these are judgments the group asks of you. Check every reason and rewrite it in your own words for SUBMISSION.md.
+import pandas as pd
+
+technique = pd.DataFrame([
+    {"task": "Cover-sheet summary",
+     "choice": "Prompting (a language model drafts the summary)",
+     "labelled_data": "None: Harbor keeps no past summaries marked good or bad, so there is nothing to train or measure a model on.",
+     "cost": "Low: no training; a prompt over the case notes, one call per case. Building a trained model would first need "
+             "hundreds of summaries written and graded by examiners.",
+     "harm_if_wrong": "A wrong summary can misstate a case to the next reader and could become part of the case record.",
+     "who_checks": "The examiner who owns the case reads and corrects every draft before it goes on the cover sheet. "
+                   "Case details go only to a model approved under the course's data-handling rules."},
+    {"task": "Letters about paying over time",
+     "choice": "Trained model (a text classifier with three classes, one per team)",
+     "labelled_data": "6,000 past letters, each marked with the team that answered it: enough to train, and to measure "
+                      "accuracy on held-out letters before use.",
+     "cost": "Low to train once; very cheap to run on about 40 letters a week, and its accuracy can be checked per team.",
+     "harm_if_wrong": "A letter sent to the wrong team is delayed until that team forwards it; it is not lost, and "
+                      "no decision about the taxpayer is made.",
+     "who_checks": "The team that receives each letter checks it fits and forwards any misrouted one; the mail room "
+                   "tracks how many letters are forwarded and retrains if the rate rises."},
+])
+display(technique)
