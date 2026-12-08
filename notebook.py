@@ -157,6 +157,71 @@ print("Not used: return_id, tax_year, filer_zip, synthetic_group")
 
 # Your work here.
 
+# outcome 3 Train and record two candidates. Record each as its own run; compare them from the runs, beside the accuracy they must beat. Call the notebook's export helper with the two run IDs from this execution to write outputs/runs.csv.
+
+# rule 5 Learn from tax years 2020 to 2022, judge on 2023, list from 2024. The 2023 returns never train a model or any step fitted to the data.
+
+# rule 6 Two candidates of different model types, each recorded as its own MLflow run, compared from what the runs recorded.
+
+
+# 2. Read the course's training and validation sets, with Monday's flag deduction_missing.
+try:
+    train_table = spark.table("training.to6_c4_8b5cfdf09a59.training")  # the training set: tax years 2020 and 2022
+    valid_table = spark.table("training.to6_c4_8b5cfdf09a59.validation")  # the validation set: tax year 2024
+except Exception:
+    train_table, valid_table = None, None  # not there: load.py makes the same rows
+
+
+
+print("wages_amt, copied from return filed, known on selection day")
+print("wages_prior_year_amt, copied from return filed, known on selection day")
+print("agi_amt, copied from return filed, known on selection day")
+print("deduction_amt, copied from return filed, known on selection day")
+print("total_tax_amt, copied from return filed, known on selection day")
+print("prior_year_amended, copied from return filed, known on selection day")
+print("posted_adjustment_amt, copied from return filed, not known on selection day")
+print("exam_result, copied from return filed, not known on selection day")
+print("withholding_amt, copied from a return file, known on selection day")
+
+
+# You do not need to read the lines below. They run load.py, beside this notebook.
+#folder = f"{course_folder}/week-04/day-02/exercise-02-fit-two-candidates"
+#exec(open(f"{folder}/load.py", encoding="utf-8").read())
+# load_sets came from the example's load.py, which is not in this project. The tables are small, so read them into pandas directly.
+assert train_table is not None and valid_table is not None, "Create the training and validation tables first."
+train, valid = train_table.toPandas(), valid_table.toPandas()
+
+
+# 3. The features known before selection, and the label. An empty amount is read as 0.
+assert "train" in globals(), "Run cells 1 and 2 first."
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score
+
+train = train[train["exam_result"].notna()].copy()  # leave out the returns with an empty label (rule 4)
+valid = valid[valid["exam_result"].notna()].copy()
+
+for df in (train, valid):
+    df["withholding_missing"] = df["withholding_amt"].isna().astype(int)  # keeps an empty amount apart from a true 0
+
+features = ["wages_amt", "wages_prior_year_amt", "agi_amt", "deduction_amt",
+            "total_tax_amt", "prior_year_amended",
+            "withholding_amt", "withholding_missing"]  # each known before selection
+
+X_train, y_train = train[features].fillna(0), (train["exam_result"] == "change").astype(int)  # an empty amount read as 0;
+X_valid, y_valid = valid[features].fillna(0), (valid["exam_result"] == "change").astype(int)  # withholding_missing says which
+print(len(X_train), "training rows and", len(X_valid), "validation rows have a label")
+print("Withholding amounts read as 0 because they were empty:", int(train["withholding_missing"].sum()), "in training,",
+      int(valid["withholding_missing"].sum()), "in validation")
+
+
+
+
+
 # COMMAND ----------
 
 # Given: export just this execution's two MLflow runs. Call after both are finished.
@@ -182,6 +247,59 @@ def export_candidate_runs(first_run_id, second_run_id):
 
 # COMMAND ----------
 
+# DBTITLE 1,Train, record and compare two candidates
+# Rule 5: fit on 2020-2022 (X_train) only, judge on 2023 (X_valid). Rule 6: two model types, one MLflow run each.
+import mlflow
+from sklearn.metrics import accuracy_score, precision_score, recall_score, roc_auc_score, average_precision_score
+
+assert "X_train" in globals(), "Run the cell above that builds X_train / X_valid first."
+mlflow.set_experiment(EXPERIMENT)
+
+# The accuracy every candidate must beat: always predict the 2020-2022 majority class, judged on 2023.
+majority = int(y_train.mean() > 0.5)
+baseline_accuracy = float((y_valid == majority).mean())
+
+candidates = {
+    "logistic_regression": make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000)),  # scaler fitted on 2020-2022 only
+    "decision_tree": DecisionTreeClassifier(max_depth=4, min_samples_leaf=20, random_state=0),
+}
+
+models, run_ids = {}, {}
+for name, model in candidates.items():
+    with mlflow.start_run(run_name=name) as run:
+        model.fit(X_train, y_train)
+        score = model.predict_proba(X_valid)[:, 1]  # score = chance of 'change'
+        pred = (score >= 0.5).astype(int)
+        mlflow.log_params({"model_type": name, "features": ",".join(features),
+                           "train_years": "2020-2022", "judge_year": "2023",
+                           "train_rows": len(X_train), "valid_rows": len(X_valid)})
+        if name == "decision_tree":
+            mlflow.log_params({"max_depth": 4, "min_samples_leaf": 20})
+        mlflow.log_metrics({
+            "valid_accuracy": accuracy_score(y_valid, pred),
+            "baseline_accuracy": baseline_accuracy,
+            "valid_precision": precision_score(y_valid, pred, zero_division=0),
+            "valid_recall": recall_score(y_valid, pred, zero_division=0),
+            "valid_roc_auc": roc_auc_score(y_valid, score),
+            "valid_average_precision": average_precision_score(y_valid, score),
+        })
+    models[name], run_ids[name] = model, run.info.run_id
+
+# Compare from what the runs recorded, not from the variables above.
+recorded = mlflow.search_runs(experiment_names=[EXPERIMENT],
+                              filter_string="attributes.run_id IN ('" + "','".join(run_ids.values()) + "')")
+cols = ["tags.mlflow.runName", "metrics.valid_accuracy", "metrics.baseline_accuracy", "metrics.valid_precision",
+        "metrics.valid_recall", "metrics.valid_roc_auc", "metrics.valid_average_precision"]
+display(recorded[cols])
+for _, r in recorded.iterrows():
+    beats = "beats" if r["metrics.valid_accuracy"] > r["metrics.baseline_accuracy"] else "does not beat"
+    print(f"{r['tags.mlflow.runName']}: accuracy {r['metrics.valid_accuracy']:.4f} {beats} the baseline {r['metrics.baseline_accuracy']:.4f}")
+
+export_candidate_runs(run_ids["logistic_regression"], run_ids["decision_tree"])
+print("Wrote", OUTPUTS / "runs.csv")
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 4. Set the group's list
 # MAGIC See CHALLENGE.md, outcome 4, and rule 7.
@@ -189,6 +307,97 @@ def export_candidate_runs(first_run_id, second_run_id):
 # COMMAND ----------
 
 # Your work here.
+
+# outcome 4 Set the group's list. On the 2023 returns, count each candidate's correct and wrong predictions of both kinds, with precision and recall. Write which error costs more for this group, and why. Choose the candidate and the threshold by that sentence, read within the group's capacity (rule 7). Then score the 2024 returns with the chosen candidate and give the group its list.
+
+#Rule 7: The list is read from the group's capacity: 4 returns for every 100 scored. Count the hundreds on the returns the list is read from: when you judge a candidate on 2023, the 2023 returns that have a closed result; when you give the group its list, the 2024 returns. For example, on 500 scored returns the capacity threshold is the score of the 20th return. Calculate that threshold even if you use a stricter cutoff. A shorter list is acceptable when you show, using the 2023 results, how the stricter cutoff changes the errors that matter to the group. The list never holds more returns than the capacity: when returns share the score at the cut, you break the tie, and you write down how the group chooses between them.
+
+import mlflow
+import numpy as np
+import pandas as pd
+from sklearn.metrics import confusion_matrix
+
+assert "models" in globals() and "run_ids" in globals(), "Run the 'Train, record and compare two candidates' cell first."
+CAPACITY_PER_100 = 4
+
+# Tie rule: order by score, highest first; returns that share a score are ordered by return_id, ascending.
+# The group chooses between tied returns by that fixed, content-free order, so the same inputs always give the same list.
+def capacity_flags(return_ids, scores):
+    """Flag the top 4 in every 100 scored returns. Returns (ordered frame, capacity, cutoff score)."""
+    df = pd.DataFrame({"return_id": np.asarray(return_ids), "change_score": np.asarray(scores, dtype=float)})
+    df = df.sort_values(["change_score", "return_id"], ascending=[False, True], kind="mergesort").reset_index(drop=True)
+    capacity = len(df) * CAPACITY_PER_100 // 100
+    cutoff = df["change_score"].iloc[capacity - 1]  # the score of the capacity-th return
+    df["selected"] = (df.index < capacity).astype(int)  # never more than capacity, ties broken by the rule above
+    return df, capacity, cutoff
+
+def policy_row(batch, name, df, capacity, cutoff):
+    return {"batch": batch, "candidate": name, "batch_size": len(df), "capacity": capacity,
+            "capacity_cutoff_score": cutoff, "strictly_above": int((df["change_score"] > cutoff).sum()),
+            "equal_to_cutoff": int((df["change_score"] == cutoff).sum()), "flagged": int(df["selected"].sum())}
+
+# 1. Each candidate on the 2023 closed results, read at capacity.
+holdout, checks, results = [], [], {}
+for name, model in models.items():
+    df, capacity, cutoff = capacity_flags(valid["return_id"], model.predict_proba(X_valid)[:, 1])
+    df = df.merge(pd.DataFrame({"return_id": valid["return_id"].values, "actual_change": y_valid.values}), on="return_id")
+    tn, fp, fn, tp = confusion_matrix(df["actual_change"], df["selected"], labels=[0, 1]).ravel()
+    precision, recall = tp / (tp + fp), tp / (tp + fn)
+    results[name] = {"tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp), "precision": precision, "recall": recall}
+    with mlflow.start_run(run_id=run_ids[name]):  # add the final-flag counts to the candidate's own run
+        mlflow.log_metrics({**results[name], "capacity_cutoff_score": float(cutoff)})
+        mlflow.log_param("selection_policy", "top 4 per 100 scored; ties by return_id ascending")
+    holdout.append(df.assign(run_id=run_ids[name]))
+    checks.append(policy_row("2023 holdout", name, df, capacity, cutoff))
+
+print("Each candidate's final 2023 flags at capacity (4 per 100 of the closed results):")
+display(pd.DataFrame(results).T.rename_axis("candidate").reset_index())
+
+# 2. Which error costs more for this group, and the choice it leads to.
+ERROR_WEIGHED_MORE = (
+    "A missed change costs Harbor more than a no-change examination: the examiners' hours for 4 in 100 returns "
+    "are already budgeted, while a return that would have changed and is not opened leaves the tax as filed and is "
+    "counted as missed in the yearly report. So the list uses the full capacity, and the candidate is the one that "
+    "finds more changes (fewer missed changes) within it."
+)
+print(ERROR_WEIGHED_MORE)
+CHOSEN = max(results, key=lambda n: (results[n]["tp"], results[n]["precision"]))  # most changes found at capacity
+print("Chosen candidate:", CHOSEN, "run", run_ids[CHOSEN])
+
+# How a stricter (shorter) cutoff would change the errors that matter, on the 2023 results.
+chosen_2023 = holdout[list(models).index(CHOSEN)]
+stricter = []
+for per_100 in (1, 2, 3, 4):
+    k = len(chosen_2023) * per_100 // 100
+    top = chosen_2023.iloc[:k]
+    tp = int(top["actual_change"].sum())
+    stricter.append({"returns_per_100": per_100, "list_size": k, "changes_found_tp": tp,
+                     "no_change_exams_fp": k - tp, "missed_changes_fn": int(chosen_2023["actual_change"].sum()) - tp})
+print("Stricter cutoffs for the chosen candidate on 2023 (a shorter list trades fewer no-change exams for more missed changes):")
+display(pd.DataFrame(stricter))
+
+# 3. Score the 2024 returns with the chosen candidate and give the group its list.
+new = spark.table(NEW_TABLE).toPandas()
+new["withholding_missing"] = new["withholding_amt"].isna().astype(int)
+new_list, capacity_2024, cutoff_2024 = capacity_flags(new["return_id"], models[CHOSEN].predict_proba(new[features].fillna(0))[:, 1])
+checks.append(policy_row("2024 new returns", CHOSEN, new_list, capacity_2024, cutoff_2024))
+
+# Baseline row of the check table.
+print(f"Baseline: majority class learned from tax years 2020-2022 ({len(y_train)} closed results), "
+      f"accuracy measured on tax year 2023 ({len(y_valid)} closed results).")
+print("Check table:")
+display(pd.DataFrame(checks))
+
+# 4. Exports, written from the arrays used to evaluate and serve, at full score precision.
+OUTPUTS.mkdir(exist_ok=True)
+pd.concat(holdout)[["run_id", "return_id", "change_score", "selected", "actual_change"]].to_csv(
+    OUTPUTS / "holdout_predictions.csv", index=False, float_format="%.17g")
+new_list[["return_id", "change_score", "selected"]].to_csv(OUTPUTS / "new_returns_list.csv", index=False, float_format="%.17g")
+export_candidate_runs(run_ids["logistic_regression"], run_ids["decision_tree"])  # rewrite runs.csv with tn/fp/fn/tp/precision/recall
+
+print(f"The group's 2024 list: {int(new_list['selected'].sum())} of {len(new_list)} returns, in the order examiners open them.")
+display(new_list[new_list["selected"] == 1])
+
 
 # COMMAND ----------
 
@@ -267,6 +476,40 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 # COMMAND ----------
 
 # Your work here.
+
+# Outcome 5: Make the list defensible. Explain the return at the top of the 2024 list in two sentences an examiner can read; the notebook's given cell shows what moved its score. Compare how much of group A's and group B's 2023 returns the list takes, with the counts, as a result that needs a reason.
+
+# Rule 3: synthetic_group is for the question about groups only; it is never a feature.
+
+# Rule 6: Two candidates of different model types, each recorded as its own MLflow run, compared from what the runs recorded.
+
+import pandas as pd
+assert "new_list" in globals() and "chosen_2023" in globals(), "Run the Outcome 4 cell first."
+
+# 1. What moved the score of the return at the top of the 2024 list (same features, same order as training).
+X_2024 = new.set_index("return_id")[features].fillna(0)
+top_return_id = new_list.iloc[0]["return_id"]
+print("Top of the 2024 list:", top_return_id, "score", new_list.iloc[0]["change_score"])
+top_pushes = pushes(models[CHOSEN], X_train, X_2024.loc[[top_return_id], X_train.columns])
+display(top_pushes)
+print("Its filed amounts beside the 2020-2022 training medians:")
+display(pd.DataFrame({"this_return": new.set_index("return_id").loc[top_return_id, features],
+                      "training_median": X_train.median()}))
+
+# 2. How much of group A's and group B's 2023 closed returns the chosen candidate's final flags take.
+# synthetic_group is joined only here, after scoring (rule 3); it never entered a model.
+groups = chosen_2023.merge(valid[["return_id", "synthetic_group"]], on="return_id", how="left")
+assert len(groups) == len(chosen_2023) and groups["synthetic_group"].notna().all()
+by_group = (groups.groupby("synthetic_group")
+                  .agg(scored=("selected", "size"), selected=("selected", "sum"),
+                       actual_changes=("actual_change", "sum"))
+                  .assign(selection_rate=lambda d: d["selected"] / d["scored"],
+                          change_rate=lambda d: d["actual_changes"] / d["scored"]))
+display(by_group.reset_index())
+gap_pp = (by_group["selection_rate"].max() - by_group["selection_rate"].min()) * 100
+higher = by_group["selection_rate"].idxmax()
+print(f"Selection-rate gap: {gap_pp:.1f} percentage points (group {higher} higher). "
+      "This comparison alone cannot tell Harbor what caused the difference; it needs a reason.")
 
 # COMMAND ----------
 
